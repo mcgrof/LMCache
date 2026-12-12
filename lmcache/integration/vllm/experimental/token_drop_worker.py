@@ -49,6 +49,7 @@ class TokenDropWorker:
         self._request_rows: list[int] = []
         self._seq_lens: list[int] | None = None
         self._block_table: torch.Tensor | None = None
+        self._destinations: dict[int, list[int]] = {}
         self._compact_now: list[bool] | None = None
 
         self._query_observation_indices: torch.Tensor | None = None
@@ -165,7 +166,13 @@ class TokenDropWorker:
                 observe_counts.append(min(requested, int(state.num_new_tokens)))
                 compact_now.append(
                     bool(
-                        algorithm.should_compact_kv(phase, physical_len, decoded_before)
+                        (
+                            not getattr(state, "require_disjoint_copy", False)
+                            or state.destination_block_ids is not None
+                        )
+                        and algorithm.should_compact_kv(
+                            phase, physical_len, decoded_before
+                        )
                     )
                 )
 
@@ -182,7 +189,14 @@ class TokenDropWorker:
                 ):
                     raise ValueError("Token dropping requires FlashAttention metadata")
 
-            if not any(observe_counts) and not any(compact_now):
+            if (
+                not any(observe_counts)
+                and not any(compact_now)
+                and not any(
+                    getattr(state, "destination_block_ids", None)
+                    for state in request_states
+                )
+            ):
                 return
             if not attn_metadata:
                 raise ValueError("Token dropping requires attention metadata")
@@ -199,6 +213,11 @@ class TokenDropWorker:
                 compact_now=compact_now,
                 num_new_tokens=query_lens,
             )
+            self._destinations = {
+                state.worker_row: state.destination_block_ids
+                for state in request_states
+                if getattr(state, "destination_block_ids", None) is not None
+            }
             # Only install after all preparation that can fail is complete.
             if any(observe_counts):
                 install_token_drop_query_hooks(self, forward_context.no_compile_layers)
@@ -407,8 +426,38 @@ class TokenDropWorker:
 
         # Preflight .item() above synchronizes the current stream. Writes below
         # are stream-ordered; completion is synchronized after the writes.
+        destination = self._destinations.get(worker_row)
+        target = None
+        if destination is not None:
+            assert kept_len is not None
+            if len(set(destination)) != len(destination) or not destination:
+                raise ValueError("Duplicate or empty private destination")
+            if kept_len > len(destination) * self._block_size:
+                raise ValueError("Private destination is too small")
+            if min(destination) < 0 or any(
+                max(destination) >= cache.shape[0] for cache in self._kv_caches.values()
+            ):
+                raise ValueError("Private destination outside cache")
+            ids = torch.tensor(destination, device=slots.device)
+            if torch.isin(ids, slots // self._block_size).any().item():
+                raise ValueError("Private destination overlaps source")
+            offsets = torch.arange(kept_len, device=slots.device)
+            target = (
+                ids[offsets // self._block_size] * self._block_size
+                + offsets % self._block_size
+            )
         for name, view in views.items():
-            view.compact_kv_in_place(kept_by_layer[name])
+            if target is None:
+                view.compact_kv_in_place(kept_by_layer[name])
+            else:
+                try:
+                    view.copy_selected(kept_by_layer[name], target)
+                except (RuntimeError, ValueError) as exc:
+                    # Only the unpublished destination can be partially written.
+                    # A failed fence propagates and requires engine recovery.
+                    synchronize_stream(slots.device, current_stream(slots.device))
+                    logger.warning("Discarding incomplete private copy: %s", exc)
+                    return None
 
         # Never publish resident length until all writes are complete/successful.
         # Failure after writes is NOT a no-op: let it propagate to engine recovery.
@@ -437,6 +486,8 @@ class TokenDropWorker:
                 )
             ):
                 if not compact_now:
+                    if worker_row in self._destinations:
+                        updates[request_id] = (self._request_generations[request_id], 0)
                     continue
 
                 kept_len = self._compact_request(
@@ -446,6 +497,8 @@ class TokenDropWorker:
                 )
                 if kept_len is None:
                     self._disable_compaction(request_id)
+                    if worker_row in self._destinations:
+                        updates[request_id] = (self._request_generations[request_id], 0)
                 else:
                     updates[request_id] = (
                         self._request_generations[request_id],
@@ -458,6 +511,7 @@ class TokenDropWorker:
             self._clear_step()
 
     def _clear_step(self) -> None:
+        self._destinations = {}
         self._request_ids = []
         self._request_rows = []
         self._query_observation_indices = None

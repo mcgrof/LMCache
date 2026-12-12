@@ -843,3 +843,34 @@ def test_worker_rejects_non_flash_attention_metadata_before_hooks(
     assert worker._seq_lens is None
     assert worker._request_ids == []
     assert not worker._observed_queries
+
+
+@pytest.mark.skipif(torch_device_type != "cuda", reason="CUDA required")
+def test_incomplete_private_copy_discards_destination(monkeypatch):
+    algorithm = _FakeAlgorithm(kept=[7, 1, 3, 4], compact=True)
+    _install_algorithms(monkeypatch, {"a": algorithm})
+    caches = _new_cache(4)
+    initial = {name: cache.clone() for name, cache in caches.items()}
+    worker = TokenDropWorker()
+    worker.register_kv_caches(caches)
+    state = _state("td", "a", resident=8)
+    state.require_disjoint_copy = True
+    state.destination_block_ids = [2]
+    worker.prepare_forward(
+        SimpleNamespace(attn_metadata={"group": _metadata([[3, 1]], [1])}),
+        [state],
+    )
+    original_copy = worker_mod.PagedKVSequenceView.copy_selected
+    calls = []
+
+    def interrupt(view, kept, slots):
+        if calls:
+            raise RuntimeError("injected failure between layers")
+        calls.append(original_copy(view, kept, slots))
+
+    monkeypatch.setattr(worker_mod.PagedKVSequenceView, "copy_selected", interrupt)
+    assert worker.compact() == {"td": (1, 0)}
+    assert calls == [4]
+    assert not torch.equal(caches[LAYER_NAMES[0]][2], initial[LAYER_NAMES[0]][2])
+    for name in LAYER_NAMES:
+        assert torch.equal(caches[name][[3, 1]], initial[name][[3, 1]])

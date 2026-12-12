@@ -117,9 +117,27 @@ def commit_completed_token_drop_updates(self, worker_meta) -> None:
         return
     updates = {}
     for request_id, (generation, length) in worker_meta.resident_kv_updates.items():
-        if request_id in stale_ids:
-            continue
         tracker = self.request_trackers.get(request_id)
+        exchange = getattr(self, "_page_exchange", None)
+        if exchange is not None and (request_id, generation) in exchange.pending:
+            allocation = self._token_drop_allocations.get(request_id)
+            valid = (
+                request_id not in stale_ids
+                and tracker is not None
+                and tracker.token_drop_generation == generation
+                and length == tracker.private_copy_budget
+                and allocation is not None
+            )
+            if exchange.finish(
+                request_id, generation, allocation.blocks[0] if valid else None
+            ):
+                tracker.allocated_block_ids[0] = [
+                    b.block_id for b in allocation.blocks[0]
+                ]
+                set_resident_kv_tokens(request_id, length)
+            continue
+        if request_id in stale_ids or getattr(tracker, "private_copy_budget", None):
+            continue
         if tracker is None or (
             tracker.token_drop_spec is None
             or tracker.token_drop_generation != generation
@@ -135,7 +153,13 @@ def admit_token_drop_request(self, request) -> None:
     """Validate supported TD mode and isolate vLLM prefix-cache access."""
     cfg = self._vllm_config
     if getattr(cfg.scheduler_config, "enable_chunked_prefill", False):
-        raise ValueError("Token dropping does not support chunked prefill")
+        tracker = getattr(self, "request_trackers", {}).get(
+            getattr(request, "request_id", None)
+        )
+        if not getattr(tracker, "private_copy_budget", None):
+            raise ValueError("Token dropping does not support chunked prefill")
+        # The fixture selector reads completed KV and observes no per-step Q.
+        # Copy only on the final prefill step; earlier chunks stay dense.
     if getattr(cfg, "speculative_config", None) is not None:
         raise ValueError("Token dropping does not support speculative decoding")
     if getattr(cfg.scheduler_config, "async_scheduling", False):
@@ -230,14 +254,37 @@ def add_token_drop_states(
         blocks = require_private_token_drop_blocks(self, request_id)
         resident = get_resident_kv_tokens(request_id)
         has_override = resident is not None
+        budget = getattr(tracker, "private_copy_budget", None)
+        logical = (
+            tracker.num_engine_computed_tokens
+            if budget
+            else tracker.num_scheduled_tokens
+        )
         if resident is None:
-            resident = tracker.num_scheduled_tokens
+            resident = logical
         if resident < scheduled:
             raise RuntimeError("Token-drop resident frontier precedes scheduled KV")
-        logical_before = tracker.num_scheduled_tokens - scheduled
+        logical_before = logical - scheduled
+        destination = None
+        if budget and logical == tracker.num_prompt_tokens and resident >= budget:
+            from lmcache.integration.vllm.experimental.private_page_exchange import (
+                PageExchange,
+            )
+
+            if getattr(self, "_page_exchange", None) is None:
+                self._page_exchange = PageExchange(self._gpu_block_pool)
+            block_size = self._group_tokens_per_block[0]
+            destination = self._page_exchange.reserve(
+                request_id,
+                tracker.token_drop_generation,
+                blocks,
+                (budget + block_size - 1) // block_size,
+            )
         metadata.token_drop_requests.append(
             LMCacheMPTokenDropRequestState(
                 request_id=request_id,
+                require_disjoint_copy=budget is not None,
+                destination_block_ids=destination,
                 algorithm=tracker.token_drop_spec.algorithm,
                 config=dict(tracker.token_drop_spec.config),
                 resident_kv_tokens=resident,
