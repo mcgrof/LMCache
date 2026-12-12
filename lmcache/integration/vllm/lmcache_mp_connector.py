@@ -1880,7 +1880,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         if is_token_drop:
             if (
-                getattr(tracker, "read_owned_dense_fixture", False)
+                tracker is not None
+                and getattr(tracker, "read_owned_dense_fixture", False)
                 and tracker.lookup_started_at is not None
             ):
                 self.scheduler_adapter.end_session(request.request_id)

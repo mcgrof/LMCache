@@ -214,9 +214,9 @@ class TokenDropWorker:
                 num_new_tokens=query_lens,
             )
             self._destinations = {
-                state.worker_row: state.destination_block_ids
+                state.worker_row: ids
                 for state in request_states
-                if getattr(state, "destination_block_ids", None) is not None
+                if (ids := getattr(state, "destination_block_ids", None)) is not None
             }
             # Only install after all preparation that can fail is complete.
             if any(observe_counts):
