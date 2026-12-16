@@ -93,6 +93,7 @@ class LMCacheMPRequestTracker:
     token_drop_spec: TokenDropSpec | None = None
     read_owned_dense_fixture: bool = False
     private_copy_budget: int | None = None
+    private_copy_out_of_pages: bool = False
     token_drop_generation: int = 0
     max_offload_tokens: int | None = None
     lookup_started_at: float | None = None

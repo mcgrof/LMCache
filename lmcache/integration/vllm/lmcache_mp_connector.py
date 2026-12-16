@@ -1858,6 +1858,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         tracker = self.request_trackers.get(request.request_id)
         is_token_drop = tracker is not None and tracker.token_drop_spec is not None
         if is_token_drop:
+            if getattr(tracker, "private_copy_out_of_pages", False):
+                return_params = dict(return_params or {})
+                return_params["lmcache.private_selection_fallback"] = (
+                    "insufficient_destination_pages"
+                )
             reset_token_drop_request(self, request.request_id)
             self._token_drop_pending_finished_ids.add(request.request_id)
 

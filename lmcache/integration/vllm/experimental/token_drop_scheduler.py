@@ -281,6 +281,7 @@ def add_token_drop_states(
                 blocks,
                 (budget + block_size - 1) // block_size,
             )
+            tracker.private_copy_out_of_pages = destination is None
         metadata.token_drop_requests.append(
             LMCacheMPTokenDropRequestState(
                 request_id=request_id,
