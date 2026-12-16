@@ -82,3 +82,5 @@ class LMCacheMPTokenDropRequestState:
     num_new_tokens: int
     generation: int
     worker_row: int = -1
+    require_disjoint_copy: bool = False
+    destination_block_ids: list[int] | None = None

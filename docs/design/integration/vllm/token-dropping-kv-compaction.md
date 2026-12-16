@@ -151,3 +151,13 @@ Full-decode CUDA Graph Q-capture, dynamic per-batch graph-mode switching,
 multi-GPU or multiple TD connector ownership, shared-prefix COW, compressed KV
 offload/persistence, chunked prefill, speculative decoding, async scheduling,
 and performance optimization are deliberately excluded from this MVP.
+
+### Private-copy capacity in the experimental restore fixture
+
+At the final prefill step, the scheduler needs enough free pages for the
+entire selection while the dense input is still resident. If those pages
+are unavailable, the request decodes from its original dense pages. The
+finished request includes
+`"lmcache.private_selection_fallback": "insufficient_destination_pages"`
+in its `kv_transfer_params`. This field reports a capacity fallback for
+that request. Its absence alone does not prove that selection ran.

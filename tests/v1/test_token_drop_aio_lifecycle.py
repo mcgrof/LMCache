@@ -14,6 +14,7 @@ pytest.importorskip("vllm")
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVQuantMode,
@@ -34,6 +35,7 @@ from lmcache.integration.vllm.experimental.token_drop_scheduler import (
     reset_preempted_token_drop_requests,
     set_resident_kv_tokens,
 )
+from lmcache.integration.vllm.experimental.token_drop_worker import TokenDropWorker
 from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 from lmcache.integration.vllm.lmcache_mp_metadata import (
     LMCacheMPConnectorMetadata,
@@ -771,3 +773,52 @@ def test_td_on_new_request_arms_apc_before_external_lookup(monkeypatch):
     LMCacheMPConnector.on_new_request(connector, request)
     assert request.skip_reading_prefix_cache is True
     assert seen == ["apc", "allocator"]
+
+
+def test_private_selection_reports_dense_decode_when_destination_will_not_fit(
+    monkeypatch,
+):
+    scheduler, output = _scheduler(logical=33, prompt=33)
+    tracker = scheduler.request_trackers["td"]
+    tracker.private_copy_budget = 17
+    pool = BlockPool(5, enable_caching=False, hash_block_size=16)
+    free = pool.get_num_free_blocks()
+    blocks = pool.get_new_blocks(3)
+    original = list(blocks)
+    scheduler._gpu_block_pool = pool
+    scheduler._group_tokens_per_block = [16]
+    scheduler._token_drop_allocations["td"].blocks = [blocks]
+    worker = TokenDropWorker()
+    # No-op compaction needs no model or device kernels.
+    monkeypatch.setattr(worker, "_ensure_kv_caches_compatible", lambda: None)
+    algorithm = Mock()
+    algorithm.should_observe_token_queries.return_value = 0
+    algorithm.should_compact_kv.return_value = True
+    monkeypatch.setattr(worker, "_algorithm_from_state", lambda state: algorithm)
+
+    for length, scheduled, phase in [(33, 33, "prefill"), (34, 1, "decode")]:
+        tracker.num_engine_computed_tokens = length
+        output.num_scheduled_tokens["td"] = scheduled
+        metadata = LMCacheMPConnectorMetadata()
+        add_token_drop_states(scheduler, output, metadata)
+        (state,) = metadata.token_drop_requests
+        assert state.phase == phase and state.resident_kv_tokens == length
+        assert state.require_disjoint_copy and state.destination_block_ids is None
+        worker.prepare_forward(SimpleNamespace(attn_metadata=None), [state])
+        assert worker.compact() == {}
+        assert not scheduler._page_exchange.pending
+        assert blocks == original and all(b.ref_cnt == 1 for b in blocks)
+    algorithm.select_kept_token_positions.assert_not_called()
+    scheduler._token_drop_finished_before_output = set()
+    scheduler._token_drop_pending_finished_ids = set()
+    scheduler._cleanup_request_tracker = scheduler.request_trackers.pop
+    scheduler.scheduler_adapter = Mock()
+    scheduler.lazy_offload = False
+    request = SimpleNamespace(request_id="td", kv_transfer_params={})
+    delayed, params = LMCacheMPConnector.request_finished(scheduler, request, [])
+    assert not delayed
+    assert params == {
+        "lmcache.private_selection_fallback": "insufficient_destination_pages"
+    }
+    pool.free_blocks(blocks)
+    assert pool.get_num_free_blocks() == free

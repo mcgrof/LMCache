@@ -41,6 +41,11 @@ class PagedKVSequenceView:
         """
         if kept_positions.ndim != 2 or kept_positions.shape[1] != self._cache.shape[3]:
             raise ValueError("Expected [kept_tokens, kv_heads] positions")
+        count = kept_positions.shape[0]
+        slots = self._blocks[:count] * self._cache.shape[2] + self._offsets[:count]
+        return self.copy_selected(kept_positions, slots)
+
+    def copy_selected(self, kept_positions: torch.Tensor, slots: torch.Tensor) -> int:
         kept_len = kept_positions.shape[0]
         if not 0 < kept_len <= self._blocks.numel():
             raise ValueError("Invalid retained token count")
@@ -50,6 +55,9 @@ class PagedKVSequenceView:
             self._blocks[kept_positions], :, self._offsets[kept_positions], heads
         ]
         self._cache[
-            self._blocks[:kept_len, None], :, self._offsets[:kept_len, None], heads
+            slots[:, None] // self._cache.shape[2],
+            :,
+            slots[:, None] % self._cache.shape[2],
+            heads,
         ] = selected
         return kept_len

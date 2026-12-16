@@ -1445,7 +1445,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         tracker = self._get_or_create_request_tracker(request)
         if tracker.token_drop_spec is not None:
             admit_token_drop_request(self, request)
-            return 0, False
+            if (
+                not getattr(tracker, "read_owned_dense_fixture", False)
+                or self._can_store
+            ):
+                return 0, False
 
         # A failed asynchronous load is bypassed until vLLM admits the request
         # for local computation via update_state_after_alloc().  The scheduler
@@ -1854,6 +1858,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         tracker = self.request_trackers.get(request.request_id)
         is_token_drop = tracker is not None and tracker.token_drop_spec is not None
         if is_token_drop:
+            if getattr(tracker, "private_copy_out_of_pages", False):
+                return_params = dict(return_params or {})
+                return_params["lmcache.private_selection_fallback"] = (
+                    "insufficient_destination_pages"
+                )
             reset_token_drop_request(self, request.request_id)
             self._token_drop_pending_finished_ids.add(request.request_id)
 
@@ -1875,6 +1884,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False, (return_params or None)
 
         if is_token_drop:
+            if (
+                tracker is not None
+                and getattr(tracker, "read_owned_dense_fixture", False)
+                and tracker.lookup_started_at is not None
+            ):
+                self.scheduler_adapter.end_session(request.request_id)
             return False, (return_params or None)
 
         # Notify LMCache to end the session for this request
